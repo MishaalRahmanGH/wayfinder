@@ -265,6 +265,14 @@ data class AppState(
     val directoryIndexing: Boolean = false,
     /** True while the address bar has an active suggestion that `Tab` should complete rather than moving focus. */
     val addressTabCompletable: Boolean = false,
+    /** True when Wayfinder's opt-in on-device AppSearch index for Booklight is enabled. */
+    val booklightSearchEnabled: Boolean = false,
+    /** Number of files and folders currently published to the Booklight AppSearch index. */
+    val booklightIndexedCount: Int = 0,
+    /** Installed/paired status of Booklight (`com.meridian11.books.booklight`). */
+    val booklightCertStatus: com.droid.wayfinder.BooklightCertStatus = com.droid.wayfinder.BooklightCertStatus.NotInstalled,
+    /** True while a Booklight AppSearch sync job is running. */
+    val booklightSyncing: Boolean = false,
 ) {
     /** Tabs currently rendered in the tab strip (excludes [detachedTabId] while torn off mid-drag). */
     val visibleTabs: List<TabState>
