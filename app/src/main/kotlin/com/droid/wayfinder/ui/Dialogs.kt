@@ -1146,7 +1146,11 @@ private fun PropertiesDialog(
                 }
                 if (e.size == 1) {
                   val shownPath =
-                    if (FsPath.isDoc(e[0].path) || FsPath.isPhone(e[0].path))
+                    if (
+                      FsPath.isDoc(e[0].path) ||
+                        FsPath.isPhone(e[0].path) ||
+                        FsPath.isSafe(e[0].path)
+                    )
                       s.displayPath(e[0].path, "/")
                     else e[0].path
                   val pathLabel = stringResource(R.string.properties_path_label)
@@ -1911,6 +1915,7 @@ private fun shortcutGroups(): List<Pair<String, List<Pair<String, String>>>> {
         stringResource(R.string.shortcut_refresh) to "F5 / Ctrl+R",
         stringResource(R.string.shortcut_open_clean) to "Alt+Shift+C",
         stringResource(R.string.shortcut_connect_server) to "Ctrl+Shift+K",
+        stringResource(R.string.palette_open_safe_folder) to "Ctrl+Shift+L",
       ),
     stringResource(R.string.shortcuts_group_quick_look) to
       listOf(

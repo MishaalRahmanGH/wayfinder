@@ -102,6 +102,13 @@ object KeyboardShortcuts {
                 CTRL_SHIFT,
               ),
             )
+            add(
+              KeyboardShortcutEntry(
+                R.string.palette_open_safe_folder,
+                KeyEvent.KEYCODE_L,
+                CTRL_SHIFT,
+              ),
+            )
           },
       ),
       KeyboardShortcutSection(

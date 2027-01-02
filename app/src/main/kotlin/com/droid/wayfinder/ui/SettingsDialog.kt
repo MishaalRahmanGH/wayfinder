@@ -1114,6 +1114,10 @@ private fun FilesAndViewSettingsContent(vm: BrowserViewModel, s: AppState) {
       Text(stringResource(R.string.action_reset_columns))
     }
   }
+
+  if (s.picker == null) {
+    SafeFolderSettingsCard(vm, s)
+  }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

@@ -12,8 +12,11 @@ import com.droid.wayfinder.data.SidebarVisibility
 import com.droid.wayfinder.data.StartupLocation
 import com.droid.wayfinder.data.TagIndex
 import com.droid.wayfinder.data.ThemeMode
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.updateAndGet
 
@@ -32,6 +35,7 @@ object SharedUi {
   private var appContext: Context? = null
   private var settings: Settings? = null
   private val _marks = MutableStateFlow(Marks())
+  private val _prunedRecentFolderRoots = MutableSharedFlow<List<String>>(extraBufferCapacity = 8)
   private val _theme = MutableStateFlow(ThemeMode.System)
   private val _startupLocation = MutableStateFlow(StartupLocation.RecentFolders)
   private val _hideStatusBar = MutableStateFlow(false)
@@ -43,6 +47,7 @@ object SharedUi {
   private val booklightSyncOwners = LinkedHashSet<String>()
   private val _aiFeaturesEnabled = MutableStateFlow(false)
   val marks: StateFlow<Marks> = _marks.asStateFlow()
+  val prunedRecentFolderRoots: SharedFlow<List<String>> = _prunedRecentFolderRoots.asSharedFlow()
   val theme: StateFlow<ThemeMode> = _theme.asStateFlow()
   val startupLocation: StateFlow<StartupLocation> = _startupLocation.asStateFlow()
   val hideStatusBar: StateFlow<Boolean> = _hideStatusBar.asStateFlow()
@@ -90,6 +95,10 @@ object SharedUi {
     appContext?.let { ctx ->
       com.droid.wayfinder.widget.CollectionWidgetProvider.refreshAll(ctx)
     }
+  }
+
+  fun notifyRecentFolderRootsPruned(roots: List<String>) {
+    if (roots.isNotEmpty()) _prunedRecentFolderRoots.tryEmit(roots)
   }
 
   fun setTheme(t: ThemeMode) {

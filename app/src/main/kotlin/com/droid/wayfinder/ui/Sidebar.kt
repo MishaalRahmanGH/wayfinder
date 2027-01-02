@@ -46,6 +46,7 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderShared
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
@@ -1172,6 +1173,21 @@ fun Sidebar(vm: BrowserViewModel, s: AppState, modifier: Modifier) {
 
       item { Divider() }
       n++
+      if (s.showSafeFolderInSidebar && s.picker == null) {
+        item(key = "safe_folder") {
+          SidebarItem(
+            stringResource(R.string.nav_safe_folder),
+            Icons.Outlined.Lock,
+            0,
+            FsPath.isSafe(activePath),
+            FsPath.SAFE_ROOT,
+            onClick = { vm.openSafeFolder() },
+            onMiddle = { vm.openSafeFolder(inNewTab = true) },
+            onSecondary = { menu.show(it, safeFolderSidebarMenu(vm, s)) },
+          )
+        }
+        n++
+      }
       item {
         SidebarItem(
           stringResource(R.string.nav_trash),

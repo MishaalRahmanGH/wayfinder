@@ -118,7 +118,11 @@ fun QuickLook(vm: BrowserViewModel, s: AppState) {
   val entry = (s.active.searchResults ?: s.active.entries).firstOrNull { it.path == path }
   LaunchedEffect(entry == null) { if (entry == null) vm.closeQuickLook() }
   if (entry == null) return
-  SyncQuickLookAiEntry(vm, if (s.picker == null && !vm.needsRoot(entry.path)) entry else null)
+  SyncQuickLookAiEntry(
+    vm,
+    if (s.picker == null && !vm.needsRoot(entry.path) && !FsPath.isSafe(entry.path)) entry
+    else null,
+  )
   val cs = MaterialTheme.colorScheme
   val noRipple = remember { MutableInteractionSource() }
 
@@ -213,6 +217,7 @@ private fun Header(vm: BrowserViewModel, e: FileEntry) {
   val prevDesc = stringResource(R.string.action_previous)
   val nextTooltip = stringResource(R.string.tooltip_quicklook_next)
   val nextDesc = stringResource(R.string.action_next)
+  val showOpenButton = !FsPath.isSafe(e.path) || e.isDir
   BoxWithConstraints(Modifier.fillMaxWidth()) {
     val compact = maxWidth < 520.dp
     if (compact) {
@@ -257,26 +262,33 @@ private fun Header(vm: BrowserViewModel, e: FileEntry) {
             }
           }
           ActionTooltip(nextTooltip) {
-            IconButton({ vm.quickLookMove(1) }, Modifier.size(48.dp).focusRing(CircleShape)) {
+            IconButton(
+              { vm.quickLookMove(1) },
+              Modifier.size(48.dp)
+                .then(if (!showOpenButton) Modifier.focusRequester(lastReq) else Modifier)
+                .focusRing(CircleShape),
+            ) {
               Icon(Icons.AutoMirrored.Outlined.ArrowForward, nextDesc)
             }
           }
-          FilledTonalButton(
-            {
-              vm.closeQuickLook()
-              vm.openSelection()
-            },
-            Modifier.padding(start = 4.dp, end = 4.dp)
-              .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-              .focusRequester(lastReq)
-              .focusRing(RoundedCornerShape(20.dp)),
-          ) {
-            Text(
-              stringResource(if (e.isDir) R.string.action_open_folder else R.string.action_open),
-              maxLines = 2,
-              overflow = TextOverflow.Ellipsis,
-              textAlign = TextAlign.Center,
-            )
+          if (showOpenButton) {
+            FilledTonalButton(
+              {
+                vm.closeQuickLook()
+                vm.openSelection()
+              },
+              Modifier.padding(start = 4.dp, end = 4.dp)
+                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                .focusRequester(lastReq)
+                .focusRing(RoundedCornerShape(20.dp)),
+            ) {
+              Text(
+                stringResource(if (e.isDir) R.string.action_open_folder else R.string.action_open),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+              )
+            }
           }
         }
       }
@@ -322,21 +334,23 @@ private fun Header(vm: BrowserViewModel, e: FileEntry) {
             Icon(Icons.AutoMirrored.Outlined.ArrowForward, nextDesc)
           }
         }
-        FilledTonalButton(
-          {
-            vm.closeQuickLook()
-            vm.openSelection()
-          },
-          Modifier.padding(horizontal = 8.dp)
-            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .focusRing(RoundedCornerShape(20.dp)),
-        ) {
-          Text(
-            stringResource(if (e.isDir) R.string.action_open_folder else R.string.action_open),
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-          )
+        if (showOpenButton) {
+          FilledTonalButton(
+            {
+              vm.closeQuickLook()
+              vm.openSelection()
+            },
+            Modifier.padding(horizontal = 8.dp)
+              .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+              .focusRing(RoundedCornerShape(20.dp)),
+          ) {
+            Text(
+              stringResource(if (e.isDir) R.string.action_open_folder else R.string.action_open),
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+              textAlign = TextAlign.Center,
+            )
+          }
         }
         ActionTooltip(closeTooltip) {
           IconButton(
@@ -357,6 +371,14 @@ private enum class LocalPreviewSafety {
   Blocked,
 }
 
+private sealed interface SafeRegularFileState {
+  data object Checking : SafeRegularFileState
+
+  data object Blocked : SafeRegularFileState
+
+  data class Safe(val file: File) : SafeRegularFileState
+}
+
 @Composable
 private fun Body(vm: BrowserViewModel, e: FileEntry) {
   if (e.isDir && !e.isServer) {
@@ -371,6 +393,50 @@ private fun Body(vm: BrowserViewModel, e: FileEntry) {
   }
   if (vm.needsRoot(e.path)) {
     Placeholder(e, stringResource(R.string.root_preview_unavailable))
+    return
+  }
+  if (FsPath.isSafe(e.path)) {
+    val safeState by
+      produceState<SafeRegularFileState>(
+        SafeRegularFileState.Checking,
+        e.path,
+        e.modified,
+        e.isLink,
+        e.mode,
+      ) {
+        value =
+          withContext(Dispatchers.IO) {
+            val resolved = vm.resolveUnlockedSafeRegularFile(e)
+            if (resolved != null) SafeRegularFileState.Safe(resolved)
+            else SafeRegularFileState.Blocked
+          }
+      }
+    when (val st = safeState) {
+      SafeRegularFileState.Checking -> CircularProgressIndicator()
+      SafeRegularFileState.Blocked ->
+        Placeholder(e, stringResource(R.string.quicklook_unsafe_local_file))
+      is SafeRegularFileState.Safe -> {
+        val ext = e.extension.lowercase()
+        val safeFile = st.file
+        val safeUri = remember(safeFile.path) { Uri.fromFile(safeFile) }
+        when {
+          e.kind == FileKind.Image -> ImagePreview(vm, e, safeUri, fileOverride = safeFile)
+          e.kind == FileKind.Video -> VideoPlayerPreview(vm, e, safeUri)
+          e.kind == FileKind.Pdf -> PdfPreview(e, fileOverride = safeFile)
+          e.kind == FileKind.Audio -> AudioPlayerPreview(vm, e, safeUri)
+          e.kind == FileKind.Text || e.kind == FileKind.Code || ext in TEXT_EXTS ->
+            TextPreview(e, fileOverride = safeFile)
+          com.droid.wayfinder.data.ArchiveFormats.isBrowsableArchiveName(e.name) ->
+            ZipPreview(vm, e, fileOverride = safeFile)
+          else ->
+            BinaryPreview(
+              e = e,
+              message = stringResource(R.string.safe_folder_quicklook_binary_notice),
+              fileOverride = safeFile,
+            )
+        }
+      }
+    }
     return
   }
   if (!FsPath.isLocalFile(e.path)) {
@@ -545,16 +611,17 @@ private data class ZipListing(
 
 /** Zip archives show their entry list (name, uncompressed size). */
 @Composable
-private fun ZipPreview(vm: BrowserViewModel, e: FileEntry) {
+private fun ZipPreview(vm: BrowserViewModel, e: FileEntry, fileOverride: File? = null) {
   val cs = MaterialTheme.colorScheme
+  val targetFile = remember(e.path, fileOverride) { fileOverride ?: File(e.path) }
   val listing by
-    produceState<Result<ZipListing>?>(null, e.path) {
+    produceState<Result<ZipListing>?>(null, targetFile.path) {
       value =
         withContext(Dispatchers.IO) {
           runCatching {
             val s =
               com.droid.wayfinder.data.ZipFileSystem.summary(
-                f = File(e.path),
+                f = targetFile,
                 password = vm.sessionArchivePassword(e.path),
               )
             ZipListing(s.entries, s.total, s.bytes, s.encrypted)
@@ -573,7 +640,11 @@ private fun ZipPreview(vm: BrowserViewModel, e: FileEntry) {
       ?: run {
         val err = r.exceptionOrNull()
         val msg = vm.formatArchiveError(err) ?: err?.message.orEmpty()
-        BinaryPreview(e, stringResource(R.string.quicklook_cant_read_archive, msg))
+        BinaryPreview(
+          e,
+          stringResource(R.string.quicklook_cant_read_archive, msg),
+          fileOverride = targetFile,
+        )
         return
       }
   Column(Modifier.fillMaxSize()) {
@@ -658,16 +729,17 @@ private fun ListingRow(
 
 /** Unknown/binary files: size plus SHA-256 and CRC32 computed in the background. */
 @Composable
-private fun BinaryPreview(e: FileEntry, message: String? = null) {
+private fun BinaryPreview(e: FileEntry, message: String? = null, fileOverride: File? = null) {
   val cs = MaterialTheme.colorScheme
   val locale = activeLocale()
   val shownMessage = message ?: stringResource(R.string.quicklook_no_preview_type)
-  var done by remember(e.path) { mutableStateOf(0L) }
+  val targetFile = remember(e.path, fileOverride) { fileOverride ?: File(e.path) }
+  var done by remember(targetFile.path) { mutableStateOf(0L) }
   val sums by
-    produceState<Result<Checksums>?>(null, e.path) {
+    produceState<Result<Checksums>?>(null, targetFile.path) {
       value =
         withContext(Dispatchers.IO) {
-          runCatching { FileInfo.checksums(File(e.path).inputStream()) { done = it } }
+          runCatching { FileInfo.checksums(targetFile.inputStream()) { done = it } }
         }
     }
   val safeSize = e.size.coerceAtLeast(0L)
@@ -802,9 +874,9 @@ private fun RemoteMediaPreview(vm: BrowserViewModel, e: FileEntry) {
 }
 
 @Composable
-private fun ImagePreview(vm: BrowserViewModel, e: FileEntry, uri: Uri) {
+private fun ImagePreview(vm: BrowserViewModel, e: FileEntry, uri: Uri, fileOverride: File? = null) {
   if (MediaPreviewSupport.isAnimatedImageExtension(e.extension)) {
-    val fallback: Any = if (FsPath.isLocalFile(e.path)) File(e.path) else uri
+    val fallback: Any = fileOverride ?: if (FsPath.isLocalFile(e.path)) File(e.path) else uri
     AnimatedImagePreview(
       e = e,
       uri = uri,
@@ -817,9 +889,24 @@ private fun ImagePreview(vm: BrowserViewModel, e: FileEntry, uri: Uri) {
     return
   }
   val ctx = LocalContext.current
-  val model: Any = remember(e.path, uri) { if (FsPath.isLocalFile(e.path)) File(e.path) else uri }
+  val model: Any =
+    remember(e.path, uri, fileOverride) {
+      fileOverride ?: if (FsPath.isLocalFile(e.path)) File(e.path) else uri
+    }
+  val isSafe = FsPath.isSafe(e.path)
   AsyncImage(
-    remember(model, e.modified) { ImageRequest.Builder(ctx).data(model).size(2048).build() },
+    remember(model, e.modified, isSafe) {
+      ImageRequest.Builder(ctx)
+        .data(model)
+        .size(2048)
+        .apply {
+          if (isSafe) {
+            memoryCachePolicy(coil3.request.CachePolicy.DISABLED)
+            diskCachePolicy(coil3.request.CachePolicy.DISABLED)
+          }
+        }
+        .build()
+    },
     e.name,
     Modifier.fillMaxSize().padding(8.dp),
     contentScale = ContentScale.Fit,
@@ -932,11 +1019,12 @@ internal suspend fun renderPdfPagesWithOpener(
   }
 
 @Composable
-private fun PdfPreview(e: FileEntry) {
+private fun PdfPreview(e: FileEntry, fileOverride: File? = null) {
   val pdfLoader = LocalPdfPreviewLoader.current
+  val targetFile = remember(e.path, fileOverride) { fileOverride ?: File(e.path) }
   val pages by
-    produceState<List<ImageBitmap>?>(null, e.path, pdfLoader) {
-      value = pdfLoader(File(e.path))
+    produceState<List<ImageBitmap>?>(null, targetFile.path, pdfLoader) {
+      value = pdfLoader(targetFile)
     }
   val listState = rememberLazyListState()
   when {
@@ -966,14 +1054,15 @@ private fun PdfPreview(e: FileEntry) {
 }
 
 @Composable
-private fun TextPreview(e: FileEntry) {
+private fun TextPreview(e: FileEntry, fileOverride: File? = null) {
   val res = LocalResources.current
+  val targetFile = remember(e.path, fileOverride) { fileOverride ?: File(e.path) }
   val text by
-    produceState<String?>(null, e.path, res) {
+    produceState<String?>(null, targetFile.path, res) {
       value =
         withContext(Dispatchers.IO) {
           runCatching {
-            File(e.path).inputStream().use { input ->
+            targetFile.inputStream().use { input ->
               val buf = ByteArray(QUICKLOOK_TEXT_PREVIEW_BYTES)
               var n = 0
               while (n < buf.size) {
@@ -1015,13 +1104,22 @@ private fun TextPreview(e: FileEntry) {
   val vScroll = rememberScrollState()
   val hScroll = rememberScrollState()
   Box(Modifier.fillMaxSize()) {
-    SelectionContainer(Modifier.fillMaxSize()) {
+    if (FsPath.isSafe(e.path)) {
       Text(
         numbered,
         Modifier.fillMaxSize().verticalScroll(vScroll).horizontalScroll(hScroll).padding(16.dp),
         fontFamily = FontFamily.Monospace,
         style = MaterialTheme.typography.bodyMedium,
       )
+    } else {
+      SelectionContainer(Modifier.fillMaxSize()) {
+        Text(
+          numbered,
+          Modifier.fillMaxSize().verticalScroll(vScroll).horizontalScroll(hScroll).padding(16.dp),
+          fontFamily = FontFamily.Monospace,
+          style = MaterialTheme.typography.bodyMedium,
+        )
+      }
     }
     ColumnScrollbar(vScroll, Modifier.align(Alignment.CenterEnd))
     HorizontalScrollbar(hScroll, Modifier.align(Alignment.BottomCenter), tag = "quicklook_text_h")
