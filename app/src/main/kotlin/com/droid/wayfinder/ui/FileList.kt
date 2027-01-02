@@ -252,6 +252,10 @@ private fun FolderView(vm: BrowserViewModel, s: AppState, tab: TabState, active:
     HomeView(vm = vm, s = s, tab = tab, active = active)
     return
   }
+  if (tab.path == FsPath.CLEAN_ROOT && tab.searchResults == null) {
+    CleanView(vm = vm, s = s, active = active)
+    return
+  }
   val locale = activeLocale()
   val res = LocalResources.current
   val visible =

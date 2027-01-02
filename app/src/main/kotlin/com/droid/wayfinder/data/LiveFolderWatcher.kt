@@ -584,6 +584,7 @@ object LiveFolderWatchPlanner {
       norm == FsPath.HOME_ROOT ||
       norm == FsPath.RECENTS_ROOT ||
       norm == FsPath.STARRED_ROOT ||
+      norm == FsPath.CLEAN_ROOT ||
       norm == FsPath.TRASH_ROOT ||
       FsPath.tagOf(norm) != null
   }

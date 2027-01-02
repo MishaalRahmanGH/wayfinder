@@ -1001,7 +1001,10 @@ fun fileMenu(vm: BrowserViewModel, s: AppState, entry: FileEntry): List<MenuEntr
     }
     if (
       single &&
-        (tab.searchResults != null || FsPath.isCollection(tab.path) || tab.path == FsPath.HOME_ROOT)
+        (tab.searchResults != null ||
+          FsPath.isCollection(tab.path) ||
+          tab.path == FsPath.HOME_ROOT ||
+          tab.path == FsPath.CLEAN_ROOT)
     ) {
       add(
         item(vm.str(R.string.action_show_in_enclosing_folder), Icons.Outlined.FindInPage) {
@@ -1190,6 +1193,19 @@ fun backgroundMenu(vm: BrowserViewModel, s: AppState): List<MenuEntry> {
   if (tab.path == FsPath.HOME_ROOT && tab.searchResults == null)
     return listOf(
       item(vm.str(R.string.action_refresh), Icons.Outlined.Refresh, "F5") { vm.refresh() },
+      item(vm.str(R.string.action_open_in_new_window), Icons.Outlined.Web, "Ctrl+N") {
+        vm.newWindow()
+      },
+    )
+  if (tab.path == FsPath.CLEAN_ROOT)
+    return listOf(
+      item(
+        vm.str(R.string.clean_rescan),
+        Icons.Outlined.Refresh,
+        if (s.dualPane) "Ctrl+R" else "F5",
+      ) {
+        vm.refresh()
+      },
       item(vm.str(R.string.action_open_in_new_window), Icons.Outlined.Web, "Ctrl+N") {
         vm.newWindow()
       },
