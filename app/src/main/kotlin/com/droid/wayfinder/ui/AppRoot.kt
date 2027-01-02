@@ -381,7 +381,7 @@ fun AppRoot(vm: BrowserViewModel) {
       val onboardingFocusTrap = remember { OnboardingFocusTrap() }
       var contentZoneFocused by remember { mutableStateOf(false) }
 
-      val nonListFocused =
+      val chromeFocused =
         titleZoneFocused ||
           pickerZoneFocused ||
           toolbarZoneFocused ||
@@ -389,10 +389,10 @@ fun AppRoot(vm: BrowserViewModel) {
           previewZoneFocused ||
           drawerZoneFocused ||
           quickLookZoneFocused ||
-          onboardingZoneFocused ||
-          focusCoord.contentAuxControlsFocused
+          onboardingZoneFocused
+      val nonListFocused = chromeFocused || focusCoord.contentAuxControlsFocused
       val anyChildFocused = nonListFocused || contentZoneFocused
-      SideEffect { focusCoord.nonListZoneFocused = nonListFocused }
+      SideEffect { focusCoord.chromeZoneFocused = chromeFocused }
       var wasQuickLookOpen by remember { mutableStateOf(s.quickLook != null) }
       LaunchedEffect(s.quickLook != null) {
         val open = s.quickLook != null
@@ -969,6 +969,7 @@ fun AppRoot(vm: BrowserViewModel) {
         val showSidebarNow = st.sidebarVisible && !isCompactViewport
         val showPreviewNow = st.previewVisible && isPreviewViewport
         val showDrawerNow = st.compactSidebarOpen && isCompactViewport
+        val isHomeDashboard = tab.path == FsPath.HOME_ROOT && tab.searchResults == null
 
         // Handle Tab / Shift+Tab before textFocus early-return so single-line SearchField /
         // AddressBar never trap Tab.
@@ -1017,6 +1018,7 @@ fun AppRoot(vm: BrowserViewModel) {
             when {
               wasFileList -> {
                 val moved = fm.moveFocus(FocusDirection.Next)
+                if (moved && isHomeDashboard && contentZoneFocused) return true
                 if (moved && focusCoord.contentAuxControlsFocused) return true
                 if (moved && showPreviewNow && previewZoneFocused) return true
                 advanceAfterContentCard()
@@ -1061,7 +1063,11 @@ fun AppRoot(vm: BrowserViewModel) {
             when {
               wasFileList -> {
                 val moved = fm.moveFocus(FocusDirection.Previous)
-                if (!moved || !focusCoord.contentAuxControlsFocused) {
+                if (
+                  !moved ||
+                    (!focusCoord.contentAuxControlsFocused &&
+                      !(isHomeDashboard && contentZoneFocused))
+                ) {
                   if (!focusCoord.requestToolbarLast()) {
                     focusCoord.requestTitleBarLast()
                   }
@@ -1244,7 +1250,7 @@ fun AppRoot(vm: BrowserViewModel) {
               k == Key.DirectionUp ||
               k == Key.DirectionLeft ||
               k == Key.DirectionRight -> {
-              if (focusCoord.nonListZoneFocused) return false
+              if (focusCoord.nonListZoneFocused || isHomeDashboard) return false
               val cols = if (tab.viewMode == ViewMode.Grid) st.gridColumns else 1
               val d =
                 when (k) {
@@ -1272,6 +1278,8 @@ fun AppRoot(vm: BrowserViewModel) {
             Key.DirectionLeft -> vm.back()
             Key.DirectionRight -> vm.forward()
             Key.DirectionUp -> vm.up()
+            Key.MoveHome -> vm.navigate(FsPath.HOME_ROOT)
+            Key.H -> if (shift) vm.navigate(FsPath.HOME_ROOT) else return false
             Key.P -> vm.togglePreview()
             Key.L -> if (shift) vm.locateInTree() else return false
             Key.Enter,
@@ -1309,6 +1317,52 @@ fun AppRoot(vm: BrowserViewModel) {
             Key.Escape -> {
               if (st.compactSidebarOpen) vm.setCompactSidebarOpen(false)
               else focusCoord.focusFileList()
+              return true
+            }
+            else -> return false
+          }
+        }
+
+        // Home dashboard owns interactive child controls (cards, filter chips, scroll arrows):
+        // handle
+        // pane-level shortcuts here while forwarding Enter, Spacebar, Delete, Arrow keys, and Menu
+        // to HomeView.
+        if (isHomeDashboard) {
+          when (k) {
+            Key.F2 -> {
+              vm.requestRename()
+              return true
+            }
+            Key.F3 -> {
+              vm.toggleDualPane()
+              return true
+            }
+            Key.F5 -> {
+              if (st.dualPane) vm.transferToOtherPane(move = false) else vm.refresh()
+              return true
+            }
+            Key.F6 -> {
+              if (st.dualPane) {
+                if (tab.selectedEntries(st.showHidden).isNotEmpty())
+                  vm.transferToOtherPane(move = true)
+                else vm.switchPane()
+                return true
+              }
+              return moveFocusWithWrap(fm, focusCoord, shift, showSidebarNow, fromFileList = true)
+            }
+            Key.Backspace,
+            Key.Back -> {
+              vm.back()
+              return true
+            }
+            Key.Forward -> {
+              vm.forward()
+              return true
+            }
+            Key.Escape -> {
+              if (st.compactSidebarOpen) vm.setCompactSidebarOpen(false)
+              else if (tab.selectedEntries(st.showHidden).isNotEmpty()) vm.clearSelection()
+              else if (tab.query.isNotEmpty()) vm.setQuery("") else return false
               return true
             }
             else -> return false
@@ -1772,6 +1826,7 @@ private fun PickerBanner(vm: BrowserViewModel, s: AppState) {
                 s.active.searchResults,
                 s.active.recentsFilter,
                 s.active.recentsNowMs,
+                s.active.homeCategory,
                 s.showHidden,
               ) {
                 vm.pickableSelection()

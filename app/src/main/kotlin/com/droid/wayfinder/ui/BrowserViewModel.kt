@@ -196,6 +196,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
     const val EXTRA_PICKER_TITLE = "com.droid.wayfinder.extra.PICKER_TITLE"
     private const val STATE_SECONDARY_TABS = "com.droid.wayfinder.state.SECONDARY_TABS"
     private const val STATE_EXTERNAL_TABS = "com.droid.wayfinder.state.EXTERNAL_TABS"
+    private const val STATE_SESSION_INITIALIZED = "com.droid.wayfinder.state.SESSION_INITIALIZED"
     private const val RECENT_DAYS = 30
     internal const val RECENTS_CACHE_TTL_MS = 60_000L
     private const val MAX_PENDING_RECENTS_DIRS_PER_TAB = 16
@@ -469,6 +470,29 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
   val state: StateFlow<AppState> = _state.asStateFlow()
   private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
   val events: SharedFlow<UiEvent> = _events.asSharedFlow()
+  internal val homeController =
+    HomeController(
+      primaryRoot = primary,
+      scope = viewModelScope,
+      ioDispatcher = Dispatchers.IO,
+      isTrashPath = trash::isInTrash,
+      trashItemCountProvider = { runCatching { trash.list().size }.getOrDefault(0) },
+    )
+
+  private fun refreshHomeDashboardAsync(sSnap: AppState = _state.value) {
+    homeController.refreshAsync(
+      primaryRoot = primary,
+      roots = sSnap.roots,
+      pins = sSnap.pins,
+      showHidden = sSnap.showHidden,
+      privateDirs = privateLocalDataDirs,
+      trashDir = File(primary, ".Wayfinder-Trash").path,
+      linuxRootPath = sSnap.linuxRootPath,
+    )
+  }
+
+  private fun isRecentsBackedPath(path: String): Boolean =
+    path == FsPath.RECENTS_ROOT || path == FsPath.HOME_ROOT
 
   private var nextTabId = 1L
   private var opSeq = 0L
@@ -484,6 +508,8 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
   private var searchJob: Job? = null
   private var searchTabId: Long = -1L
   private val pendingPinOpens = java.util.concurrent.atomic.AtomicInteger(0)
+  private val inFlightQuickFolderCreates: MutableSet<String> =
+    java.util.concurrent.ConcurrentHashMap.newKeySet()
   internal val isOpeningPin: Boolean
     get() = pendingPinOpens.get() > 0
 
@@ -744,22 +770,24 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         start != null &&
           (hasHiddenSegment(start) || startFile?.second?.let { hasHiddenSegment(it) } == true)
       }
+    val isRestoringActiveSession = handle.get<Any>(STATE_SESSION_INITIALIZED) as? Boolean == true
+    handle[STATE_SESSION_INITIALIZED] = true
+    val pickerFallback =
+      File(primary, Environment.DIRECTORY_DOWNLOADS).path.takeIf { File(it).isDirectory } ?: primary
     val startPaths =
-      when {
-        claimedTransfer != null -> listOf(claimedTransfer.path)
-        picker != null ->
-          listOf(
-            start
-              ?: File(primary, Environment.DIRECTORY_DOWNLOADS).path.takeIf { File(it).isDirectory }
-              ?: primary,
-          )
-        secondaryWindow ->
-          if (start != null) listOf(start)
-          else savedSecondaryTabs.ifEmpty { listOf(FsPath.RECENTS_ROOT) }
-        start != null && openStartInNewTab -> savedTabs + start
-        start != null -> listOf(start)
-        else -> savedTabs.ifEmpty { listOf(FsPath.RECENTS_ROOT) }
-      }
+      com.droid.wayfinder.data.HomeDashboard.resolveInitialTabPaths(
+        claimedTransferPath = claimedTransfer?.path,
+        isPicker = picker != null,
+        pickerFallbackPath = pickerFallback,
+        isSecondaryWindow = secondaryWindow,
+        startPath = start,
+        openStartInNewTab = openStartInNewTab,
+        savedTabs = savedTabs,
+        savedSecondaryTabs = savedSecondaryTabs,
+        onboardingCompleted = settings.onboardingCompleted,
+        isRestoringActiveSession = isRestoringActiveSession,
+        startupLocation = settings.startupLocation,
+      )
     if (!settings.isColumnVisible(settings.sortKey)) {
       settings.sortKey = SortKey.Name
       settings.sortAsc = true
@@ -777,6 +805,8 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         claimedTransfer != null || secondaryWindow || picker != null -> 0
         start != null && openStartInNewTab -> tabs.lastIndex
         start != null -> 0
+        !isRestoringActiveSession &&
+          settings.startupLocation == com.droid.wayfinder.data.StartupLocation.Home -> 0
         else -> settings.activeTab
       }.coerceIn(0, tabs.lastIndex)
     val initialDrive = discoverDriveAccounts()
@@ -812,6 +842,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         marks = SharedUi.marks.value,
         zoom = settings.zoom.coerceIn(0.7f, 1.6f),
         theme = SharedUi.theme.value,
+        startupLocation = SharedUi.startupLocation.value,
         modifiedColumn = settings.modifiedColumn,
         typeColumn = settings.typeColumn,
         sizeColumn = settings.sizeColumn,
@@ -846,6 +877,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         linuxProviderAuthority = initialLinuxProvider,
         workProfiles = initialWorkProfiles,
         sidebarVisibility = initialVisibility,
+        showSafeFolderInSidebar = SharedUi.showSafeFolderInSidebar.value,
         showSafMountTip = settings.showSafMountTip,
         localizedVirtualLabels = buildLocalizedVirtualLabels(),
       )
@@ -862,7 +894,17 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         setQuery(claimedTransfer.query)
       }
     } else {
-      if (openStartInNewTab && start != null && picker == null && !secondaryWindow) persist()
+      val freshHomeStartup =
+        !isRestoringActiveSession &&
+          settings.startupLocation == com.droid.wayfinder.data.StartupLocation.Home &&
+          start == null &&
+          picker == null &&
+          !secondaryWindow
+      if (
+        (openStartInNewTab && start != null && picker == null && !secondaryWindow) ||
+          freshHomeStartup
+      )
+        persist()
       if (secondaryWindow) persist()
       tabs.forEachIndexed { i, t ->
         load(t.id, select = startFile?.second?.takeIf { i == initialActiveIdx })
@@ -904,10 +946,18 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
     }
     viewModelScope.launch { SharedUi.theme.collect { t -> _state.update { it.copy(theme = t) } } }
     viewModelScope.launch {
+      SharedUi.startupLocation.collect { loc -> _state.update { it.copy(startupLocation = loc) } }
+    }
+    viewModelScope.launch {
       SharedUi.hideStatusBar.collect { h -> _state.update { it.copy(hideStatusBar = h) } }
     }
     viewModelScope.launch {
       SharedUi.sidebarVisibility.collect { vis -> onSidebarVisibilityUpdated(vis) }
+    }
+    viewModelScope.launch {
+      SharedUi.showSafeFolderInSidebar.collect { vis ->
+        _state.update { it.copy(showSafeFolderInSidebar = vis) }
+      }
     }
     viewModelScope.launch { SharedUi.rootAccess.collect { onRootAccessChanged() } }
     viewModelScope.launch {
@@ -1048,7 +1098,14 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
           object : StorageManager.StorageVolumeCallback() {
             override fun onStateChanged(volume: android.os.storage.StorageVolume) {
               _state.update { it.copy(roots = loadRoots()) }
-              if (_state.value.sidebarVisibility.phone) {
+              val sSnap = _state.value
+              if (
+                sSnap.tabs.any { it.path == FsPath.HOME_ROOT } ||
+                  sSnap.secondary?.path == FsPath.HOME_ROOT
+              ) {
+                refreshHomeDashboardAsync(sSnap)
+              }
+              if (sSnap.sidebarVisibility.phone) {
                 refreshPhoneStatus(stagedRetry = true)
               }
               refreshDirectoryIndex()
@@ -1135,11 +1192,11 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
       } else if (!deferReloads) {
         if (t.id in activeExplicitLoadTokens) {
           pendingSilentReloadAfterExplicit += t.id
-          if (t.path == FsPath.RECENTS_ROOT) {
+          if (isRecentsBackedPath(t.path)) {
             pendingSilentRecentsDirsByTab.remove(t.id)
             pendingSilentRecentsOverflowTabs += t.id
           }
-        } else if (t.path == FsPath.RECENTS_ROOT) {
+        } else if (isRecentsBackedPath(t.path)) {
           silentRefreshRecents(t.id, emptySet(), includeFullScan = true)
         } else {
           load(t.id, keepSelection = true, silent = true)
@@ -1895,6 +1952,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
       searchFilter = transferred.searchFilter,
       recentsFilter = transferred.recentsFilter,
       recentsNowMs = transferred.recentsNowMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+      homeCategory = transferred.homeCategory,
     )
   }
 
@@ -2174,6 +2232,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
   private var lastLocaleTag: String? = app.activeLocale().toLanguageTag()
 
   private fun buildLocalizedVirtualLabels(): Map<String, String> = buildMap {
+    put(FsPath.HOME_ROOT, str(com.droid.wayfinder.R.string.nav_home))
     put(FsPath.RECENTS_ROOT, str(com.droid.wayfinder.R.string.nav_recents))
     put(FsPath.STARRED_ROOT, str(com.droid.wayfinder.R.string.nav_starred))
     put(FsPath.TRASH_ROOT, str(com.droid.wayfinder.R.string.nav_trash))
@@ -2279,11 +2338,11 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
     pendingSilentReloadAfterExplicit.remove(id)
     clearQueuedSilentRecentsDirs(id)
     stale.remove(id)
-    if (path == FsPath.RECENTS_ROOT) {
+    if (isRecentsBackedPath(path)) {
       if (silent) {
-        silentRefreshRecents(id, emptySet())
+        silentRefreshRecents(id, emptySet(), expectedPath = path)
       } else {
-        loadRecents(id, keepSelection, select)
+        loadRecents(id, keepSelection, select, expectedPath = path)
       }
       return
     }
@@ -2647,10 +2706,10 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         entries = list,
         loading = stillLoading,
         error = null,
-        recentsNowMs = if (expectedPath == FsPath.RECENTS_ROOT) nowMs else t.recentsNowMs,
+        recentsNowMs = if (isRecentsBackedPath(expectedPath)) nowMs else t.recentsNowMs,
       )
     val validPaths =
-      if (expectedPath == FsPath.RECENTS_ROOT) {
+      if (isRecentsBackedPath(expectedPath)) {
         base.visible(hidden, nowMs).mapTo(HashSet()) { it.path }
       } else {
         val paths = list.mapTo(HashSet()) { it.path }
@@ -2714,7 +2773,12 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
    *    items right away.
    * 3. Runs a pruned single-syscall NIO scan on IO to merge any unindexed POSIX / Linux VM files.
    */
-  private fun loadRecents(id: Long, keepSelection: Boolean = false, select: String? = null) {
+  private fun loadRecents(
+    id: Long,
+    keepSelection: Boolean = false,
+    select: String? = null,
+    expectedPath: String = FsPath.RECENTS_ROOT,
+  ) {
     val initialNow = System.currentTimeMillis()
     val cached = freshCachedRecents(initialNow)
     val gen = recentsGeneration.get()
@@ -2725,7 +2789,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
       if (cached != null && cur.entries.isEmpty()) {
         applyLoadedEntries(
           cur,
-          FsPath.RECENTS_ROOT,
+          expectedPath,
           cached,
           stillLoading = true,
           keepSelection = keepSelection,
@@ -2748,6 +2812,9 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
     var completedNormally = false
     loadJobs[id] = viewModelScope.launch {
       try {
+        if (expectedPath == FsPath.HOME_ROOT) {
+          refreshHomeDashboardAsync()
+        }
         val now = System.currentTimeMillis()
         val since = now - RECENT_DAYS * 24L * 3600 * 1000
         val rootPaths = roots().map { it.path }.filter { FsPath.isLocalFile(it) }
@@ -2778,7 +2845,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
           updateTab(id) { cur ->
             applyLoadedEntries(
               cur,
-              FsPath.RECENTS_ROOT,
+              expectedPath,
               tier2Entries,
               stillLoading = true,
               keepSelection = true,
@@ -2817,7 +2884,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         updateTab(id) { cur ->
           applyLoadedEntries(
             cur,
-            FsPath.RECENTS_ROOT,
+            expectedPath,
             merged,
             stillLoading = false,
             keepSelection = true,
@@ -2830,7 +2897,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         throw e
       } catch (e: Exception) {
         updateTab(id) {
-          if (it.path == FsPath.RECENTS_ROOT)
+          if (it.path == expectedPath)
             it.copy(
               loading = false,
               error =
@@ -2845,7 +2912,12 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
           val dirs = pendingSilentRecentsDirsByTab.remove(id)?.toSet().orEmpty()
           val overflowed = pendingSilentRecentsOverflowTabs.remove(id)
           if (queuedSilent && completedNormally) {
-            silentRefreshRecents(id, dirs, includeFullScan = overflowed)
+            silentRefreshRecents(
+              id,
+              dirs,
+              includeFullScan = overflowed,
+              expectedPath = expectedPath,
+            )
           }
         }
       }
@@ -2853,7 +2925,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
   }
 
   /**
-   * Lightweight, silent live refresh for a visible `recents://` tab: queries
+   * Lightweight, silent live refresh for a visible `recents://` or `home://` tab: queries
    * [android.provider.MediaStore] (plus a single-directory non-recursive check of
    * [changedLocalDirs] when known, or a full NIO scan when [includeFullScan] is requested for
    * `ON_STOP -> ON_START` catch-up / burst overflow) and prunes deleted entries without flashing a
@@ -2863,9 +2935,10 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
     id: Long,
     changedLocalDirs: Set<String>,
     includeFullScan: Boolean = false,
+    expectedPath: String = _state.value.tabById(id)?.path ?: FsPath.RECENTS_ROOT,
   ) {
     val prevTab = _state.value.tabById(id) ?: return
-    if (prevTab.path != FsPath.RECENTS_ROOT) return
+    if (!isRecentsBackedPath(prevTab.path) || prevTab.path != expectedPath) return
     loadJobs[id]?.cancel()
     activeExplicitLoadTokens.remove(id)
     pendingSilentReloadAfterExplicit.remove(id)
@@ -2875,6 +2948,9 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
     val prevEntries = prevTab.entries
     loadJobs[id] = viewModelScope.launch {
       try {
+        if (expectedPath == FsPath.HOME_ROOT) {
+          refreshHomeDashboardAsync()
+        }
         val now = System.currentTimeMillis()
         val since = now - RECENT_DAYS * 24L * 3600 * 1000
         val rootPaths = roots().map { it.path }.filter { FsPath.isLocalFile(it) }
@@ -2929,7 +3005,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         val curTab = _state.value.tabById(id)
         if (
           curTab != null &&
-            curTab.path == FsPath.RECENTS_ROOT &&
+            curTab.path == expectedPath &&
             curTab.error == null &&
             !curTab.loading &&
             LiveFolderWatchPlanner.entriesEquivalent(curTab.entries, merged)
@@ -2939,7 +3015,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         updateTabPruningVisible(id) { cur, _ ->
           applyLoadedEntries(
             cur,
-            FsPath.RECENTS_ROOT,
+            expectedPath,
             merged,
             stillLoading = false,
             keepSelection = true,
@@ -2956,11 +3032,12 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
   }
 
   /**
-   * Lists real folders, archives and the virtual collections (Recents, Starred, Phone, color tags).
+   * Lists real folders, archives and the virtual collections (Home, Recents, Starred, Phone, color
+   * tags).
    */
   private suspend fun listAny(path: String, fresh: Boolean = false): List<FileEntry> =
     when {
-      path == FsPath.RECENTS_ROOT -> recents(fresh)
+      isRecentsBackedPath(path) -> recents(fresh)
       path == FsPath.STARRED_ROOT -> statAll(_state.value.marks.starred)
       FsPath.isPhone(path) -> phoneFs.list(path)
       FsPath.tagOf(path) != null -> statAll(_state.value.marks.pathsWith(FsPath.tagOf(path)!!))
@@ -3222,7 +3299,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
     val s = _state.value
     fun isAffected(tabPath: String): Boolean {
       val norm = FsPath.normalize(tabPath)
-      if (norm == FsPath.RECENTS_ROOT) return true
+      if (isRecentsBackedPath(norm)) return true
       return affectedParents.any { parent ->
         norm.equals(parent, ignoreCase = true) ||
           FsPath.isWithin(parent, norm) ||
@@ -3258,7 +3335,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         return
       }
     }
-    if (t.path == FsPath.RECENTS_ROOT) invalidateRecentsCache()
+    if (isRecentsBackedPath(t.path)) invalidateRecentsCache()
     if (_state.value.sidebarVisibility.phone) refreshPhoneStatus()
     refreshDirectoryIndex()
     load(t.id, keepSelection = true)
@@ -3316,7 +3393,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
   // ---------------------------------------------------------------- tabs
 
   fun newTab(path: String? = null, activate: Boolean = true) {
-    val t = newTabState(path ?: roots().first().path)
+    val t = newTabState(path ?: FsPath.HOME_ROOT)
     if (activate) cancelAddressAutocomplete()
     _state.update { s ->
       val idx = (s.tabs.indexOfFirst { it.id == s.activeId } + 1).coerceIn(0, s.tabs.size)
@@ -3333,7 +3410,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
   }
 
   fun newTabAfter(anchorTabId: Long, path: String? = null, activate: Boolean = true) {
-    val t = newTabState(path ?: roots().first().path)
+    val t = newTabState(path ?: FsPath.HOME_ROOT)
     if (activate) cancelAddressAutocomplete()
     _state.update { s ->
       val anchorIdx = s.tabs.indexOfFirst { it.id == anchorTabId }
@@ -3370,6 +3447,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
           sortAsc = src.sortAsc,
           recentsFilter = src.recentsFilter,
           recentsNowMs = src.recentsNowMs,
+          homeCategory = src.homeCategory,
         )
     cancelAddressAutocomplete()
     _state.update { st ->
@@ -3621,6 +3699,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
       searchFilter = t.searchFilter,
       recentsFilter = t.recentsFilter,
       recentsNowMs = t.recentsNowMs,
+      homeCategory = t.homeCategory,
       promoteTargetToPrimary = effectiveDrain && !secondaryWindow && picker == null,
     )
   }
@@ -3934,7 +4013,19 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
    * [external]: another app asked for the location, so root mode never serves this tab from now on.
    */
   fun navigate(path: String, id: Long = tab.id, select: String? = null, external: Boolean = false) {
+    if (path.isBlank() || path.any { it == '\u0000' || it < ' ' || it == '\u007f' }) {
+      toast(str(com.droid.wayfinder.R.string.toast_cannot_open_location))
+      cancelAddressAutocomplete()
+      _state.update { it.copy(addressEditing = false, addressTabCompletable = false) }
+      return
+    }
     var p = storageName(localizeDocPath(FsPath.normalize(path)))
+    if (!FsPath.isLocal(p) && !FsPath.isVirtual(p) && !FsPath.isRemote(p) && !FsPath.isPhone(p)) {
+      toast(str(com.droid.wayfinder.R.string.toast_cannot_open_location))
+      cancelAddressAutocomplete()
+      _state.update { it.copy(addressEditing = false, addressTabCompletable = false) }
+      return
+    }
     if (refuseRootArchive(FsPath.zipSplit(p)?.first)) return
     val rootOpens = !external && needsRoot(p)
     // The user goes on from a tab another app opened to a folder that needs root: that gets a tab
@@ -5077,6 +5168,12 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         quickLook = s.quickLook?.takeIf { it in visibleActive },
       )
     }
+    val sSnap = _state.value
+    if (
+      sSnap.tabs.any { it.path == FsPath.HOME_ROOT } || sSnap.secondary?.path == FsPath.HOME_ROOT
+    ) {
+      refreshHomeDashboardAsync(sSnap)
+    }
   }
 
   fun toggleSidebar() {
@@ -5552,6 +5649,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
   }
 
   fun onboardingFinish() {
+    val wasReplay = _state.value.onboarding.isReplay
     OnboardingOpenWithBridge.clear(app)
     settings.onboardingCompleted = true
     settings.shownDefaultHandlerPrompt = true
@@ -5565,6 +5663,29 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         sidebarVisible = restoreSidebar ?: s.sidebarVisible,
         compactSidebarOpen = false,
       )
+    }
+    if (!wasReplay && !secondaryWindow && picker == null) {
+      val main = _state.value.mainTab
+      if (main.path != FsPath.HOME_ROOT) {
+        updateTab(main.id) { cur ->
+          cur.copy(
+            path = FsPath.HOME_ROOT,
+            back = emptyList(),
+            forward = emptyList(),
+            entries = emptyList(),
+            selection = emptySet(),
+            anchor = null,
+            focused = null,
+            query = "",
+            searchResults = null,
+            error = null,
+            homeCategory = com.droid.wayfinder.data.HomeRecentsCategory.All,
+          )
+        }
+        load(main.id)
+        revealInTree(FsPath.HOME_ROOT)
+      }
+      persist()
     }
   }
 
@@ -5662,6 +5783,10 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
       )
     }
     _state.value.tree.expanded.filter(FsPath::isLocal).forEach { ensureChildren(it) }
+  }
+
+  fun setStartupLocation(location: com.droid.wayfinder.data.StartupLocation) {
+    SharedUi.setStartupLocation(location)
   }
 
   fun setThemeMode(mode: ThemeMode) {
@@ -5844,7 +5969,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
   fun newWindow(path: String? = null, targetDisplayId: Int? = null) =
     emit(
       UiEvent.NewWindow(
-        path ?: FsPath.RECENTS_ROOT,
+        path ?: FsPath.HOME_ROOT,
         targetDisplayId,
         external = _state.value.tabs.any { it.external && it.path == path },
       ),
@@ -6088,6 +6213,136 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
     }
   }
 
+  fun setHomeRecentsCategory(
+    category: com.droid.wayfinder.data.HomeRecentsCategory,
+    tabId: Long = tab.id,
+  ) {
+    updateTabPruningVisible(tabId) { cur, now ->
+      cur.copy(homeCategory = category, recentsNowMs = now)
+    }
+  }
+
+  fun openHomeSeeAll(tabId: Long = tab.id, newTab: Boolean = false) {
+    val curCat =
+      _state.value.tabById(tabId)?.homeCategory ?: com.droid.wayfinder.data.HomeRecentsCategory.All
+    val filter = RecentsFilter(category = curCat.toSearchCategory())
+    if (newTab) {
+      val t = newTabState(FsPath.RECENTS_ROOT).copy(recentsFilter = filter)
+      _state.update { s ->
+        val idx = (s.tabs.indexOfFirst { it.id == s.activeId } + 1).coerceIn(0, s.tabs.size)
+        s.copy(
+          tabs = s.tabs.toMutableList().also { it.add(idx, t) },
+        )
+      }
+      load(t.id)
+      persist()
+    } else {
+      navigate(FsPath.RECENTS_ROOT, id = tabId)
+      setRecentsFilter(filter, tabId = tabId)
+    }
+  }
+
+  private fun safeEnsureCanonicalQuickFolderNoFollow(target: String): Boolean {
+    if (!com.droid.wayfinder.data.HomeDashboard.isCanonicalQuickFolder(primary, target))
+      return false
+    val normPrimary = FsPath.normalize(primary)
+    val normTarget = FsPath.normalize(target)
+    if (isLexicalPrivateLocalPath(normTarget) || trash.isInTrash(normTarget)) return false
+    return runCatching {
+        val rootNio = java.nio.file.Paths.get(normPrimary)
+        if (
+          java.nio.file.Files.isSymbolicLink(rootNio) ||
+            !java.nio.file.Files.isDirectory(rootNio, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        ) {
+          return@runCatching false
+        }
+        val relSegs =
+          normTarget.removePrefix(normPrimary).trim('/').split('/').filter { it.isNotEmpty() }
+        if (relSegs.isEmpty() || relSegs.size > FsPath.MAX_DEPTH) return@runCatching false
+        var cur = rootNio
+        for (seg in relSegs) {
+          if (!FsPath.isSafeName(seg)) return@runCatching false
+          cur = cur.resolve(seg)
+          if (java.nio.file.Files.isSymbolicLink(cur)) return@runCatching false
+          if (java.nio.file.Files.exists(cur, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            if (!java.nio.file.Files.isDirectory(cur, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+              return@runCatching false
+            }
+          } else {
+            try {
+              java.nio.file.Files.createDirectory(cur)
+            } catch (_: java.nio.file.FileAlreadyExistsException) {
+              if (
+                java.nio.file.Files.isSymbolicLink(cur) ||
+                  !java.nio.file.Files.isDirectory(cur, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+              ) {
+                return@runCatching false
+              }
+            }
+          }
+        }
+        HomeController.isSafeRealDirectoryNoFollow(
+          candidatePath = normTarget,
+          allowedRoots = listOf(normPrimary),
+          privateDirs = privateLocalDataDirs,
+          isTrashPath = trash::isInTrash,
+        )
+      }
+      .getOrDefault(false)
+  }
+
+  fun openHomeFolderShortcut(
+    shortcut: com.droid.wayfinder.data.HomeFolderShortcut,
+    newTab: Boolean = false,
+    activateNewTab: Boolean = true,
+    tabId: Long = tab.id,
+  ) {
+    val target = FsPath.normalize(shortcut.path)
+    if (!FsPath.isLocalFile(target) || isLexicalPrivateLocalPath(target)) {
+      toast(str(com.droid.wayfinder.R.string.toast_cannot_open_location))
+      return
+    }
+    if (
+      !shortcut.exists &&
+        com.droid.wayfinder.data.HomeDashboard.isCanonicalQuickFolder(primary, target)
+    ) {
+      if (_state.value.picker?.mode == PickerMode.OpenFile) {
+        toast(str(com.droid.wayfinder.R.string.toast_cannot_open_location))
+        return
+      }
+      if (!inFlightQuickFolderCreates.add(target)) return
+      pendingPinOpens.incrementAndGet()
+      viewModelScope.launch {
+        try {
+          val ok =
+            withContext(Dispatchers.IO) {
+              safeEnsureCanonicalQuickFolderNoFollow(target)
+            }
+          if (!ok) {
+            toast(str(com.droid.wayfinder.R.string.toast_cannot_open_location))
+          } else {
+            refreshHomeDashboardAsync()
+            if (newTab) {
+              newTab(target, activate = activateNewTab)
+            } else {
+              val destTab = _state.value.tabById(tabId)
+              if (destTab != null && destTab.path == FsPath.HOME_ROOT) {
+                navigate(target, id = destTab.id)
+              }
+            }
+          }
+        } finally {
+          inFlightQuickFolderCreates.remove(target)
+          pendingPinOpens.decrementAndGet()
+        }
+      }
+    } else if (newTab) {
+      newTab(target, activate = activateNewTab)
+    } else {
+      navigate(target, id = tabId)
+    }
+  }
+
   fun setQuery(q: String) {
     searchJob?.cancel()
     val id = tab.id
@@ -6095,11 +6350,12 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
     val root = tab.path
     val filter = tab.searchFilter
     val external = tab.external
-    // "Everywhere" walks every storage volume; "This folder" walks the current folder (not virtual
-    // views).
+    // "Everywhere" walks every storage volume; "This folder" walks the current folder (Home also
+    // searches all volumes).
     val starts =
       when {
-        filter.scope == SearchScope.Everywhere -> roots().map { it.path }
+        filter.scope == SearchScope.Everywhere || root == FsPath.HOME_ROOT ->
+          roots().map { it.path }
         FsPath.isVirtual(root) -> emptyList()
         else -> listOf(root)
       }
@@ -6110,7 +6366,7 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
           query = q,
           searching = false,
           searchResults = if (q.isBlank()) null else emptyList(),
-          recentsNowMs = if (cur.path == FsPath.RECENTS_ROOT) now else cur.recentsNowMs,
+          recentsNowMs = if (isRecentsBackedPath(cur.path)) now else cur.recentsNowMs,
         )
       }
       return
@@ -6469,10 +6725,10 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
   }
 
   /**
-   * Opens a pinned folder or file from the sidebar (navigates into folders/archives, opens and
-   * reveals regular files).
+   * Opens a pinned folder or file from the sidebar or Home (navigates into folders/archives, opens
+   * and reveals regular files).
    */
-  fun openPinned(path: String, newTab: Boolean = false) {
+  fun openPinned(path: String, newTab: Boolean = false, tabId: Long = tab.id) {
     pendingPinOpens.incrementAndGet()
     viewModelScope.launch {
       try {
@@ -6491,17 +6747,23 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
               else null
             }
           if (localEntry != null) {
+            if (_state.value.picker?.mode == PickerMode.OpenFile) {
+              pick(listOf(localEntry))
+              return@launch
+            }
             if (isBrowsableArchive(localEntry)) {
               if (newTab) newTab(FsPath.zipRoot(path), activate = false)
-              else navigate(FsPath.zipRoot(path))
+              else navigate(FsPath.zipRoot(path), id = tabId)
             } else {
               val parent = FsPath.parent(path)
+              val targetTab = _state.value.tabById(tabId) ?: tab
               if (newTab && parent != null) {
                 newTab(parent, activate = true)
               } else {
-                if (parent != null && tab.path != parent) navigate(parent, select = path)
+                if (parent != null && targetTab.path != parent)
+                  navigate(parent, select = path, id = targetTab.id)
                 else if (parent != null)
-                  updateTab(tab.id) {
+                  updateTab(targetTab.id) {
                     it.copy(selection = setOf(path), anchor = path, focused = path)
                   }
                 openFile(path, displayName = localEntry.name)
@@ -6509,23 +6771,31 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
             }
             return@launch
           }
-          if (newTab) newTab(path, activate = false) else navigate(path)
+          if (newTab) newTab(path, activate = false) else navigate(path, id = tabId)
           return@launch
         }
         val stat =
           withContext(Dispatchers.IO) { runCatching { repo.fs(path).stat(path) }.getOrNull() }
         if (stat != null && !stat.isDir) {
+          if (_state.value.picker?.mode == PickerMode.OpenFile) {
+            pick(listOf(stat))
+            return@launch
+          }
           val parent = FsPath.parent(path)
+          val targetTab = _state.value.tabById(tabId) ?: tab
           if (newTab && parent != null) {
             newTab(parent, activate = true)
           } else {
-            if (parent != null && tab.path != parent) navigate(parent, select = path)
+            if (parent != null && targetTab.path != parent)
+              navigate(parent, select = path, id = targetTab.id)
             else if (parent != null)
-              updateTab(tab.id) { it.copy(selection = setOf(path), anchor = path, focused = path) }
+              updateTab(targetTab.id) {
+                it.copy(selection = setOf(path), anchor = path, focused = path)
+              }
             openFile(path, displayName = stat.name)
           }
         } else {
-          if (newTab) newTab(path, activate = false) else navigate(path)
+          if (newTab) newTab(path, activate = false) else navigate(path, id = tabId)
         }
       } finally {
         pendingPinOpens.decrementAndGet()
@@ -6547,6 +6817,12 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
     settings.pins = l
     if (l.any { it !in prev }) lastDirectoryScanCompletedMs.set(-1L)
     _state.update { it.copy(pins = l) }
+    val sSnap = _state.value
+    if (
+      sSnap.tabs.any { it.path == FsPath.HOME_ROOT } || sSnap.secondary?.path == FsPath.HOME_ROOT
+    ) {
+      refreshHomeDashboardAsync(sSnap)
+    }
     syncAppShortcuts()
     syncBooklightIndex()
   }
@@ -10191,6 +10467,14 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
     return buildList {
       add(
         IndexedDirectory(
+          FsPath.HOME_ROOT,
+          str(com.droid.wayfinder.R.string.nav_home),
+          depth = 0,
+          source = DirectorySource.VIRTUAL,
+        ),
+      )
+      add(
+        IndexedDirectory(
           FsPath.RECENTS_ROOT,
           str(com.droid.wayfinder.R.string.nav_recents),
           depth = 0,
@@ -10631,10 +10915,12 @@ class BrowserViewModel(private val app: Application, private val handle: SavedSt
         slashNorm.startsWith("phone/", ignoreCase = true)
     )
       return true
-    return s.rootLabels.values.any { label ->
-      label.isNotBlank() &&
+    return s.rootLabels.entries.any { (rootPath, label) ->
+      rootPath != "__linux__" &&
+        label.isNotBlank() &&
         (slashNorm.equals(label, ignoreCase = true) ||
-          slashNorm.startsWith("$label/", ignoreCase = true))
+          ((!FsPath.isVirtual(rootPath) || rootPath == FsPath.PHONE_ROOT) &&
+            slashNorm.startsWith("$label/", ignoreCase = true)))
     }
   }
 
